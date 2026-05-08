@@ -113,7 +113,10 @@ class MeterDataAggregator:
 
         # Calculate percentage of total consumption
         total_consumption = agg_results['total_kwh'].sum()
-        agg_results['percentage'] = (agg_results['total_kwh'] / total_consumption * 100) if total_consumption > 0 else 0
+        if total_consumption > 0:
+            agg_results['percentage'] = (agg_results['total_kwh'] / total_consumption * 100)
+        else:
+            agg_results['percentage'] = 0.0
 
         # Add cost calculation if prices are available
         agg_results['total_cost'] = None
@@ -146,9 +149,9 @@ class MeterDataAggregator:
         """
         transitions = []
 
-        # Group intervals by date
-        self.df['date'] = self.df['timestamp'].dt.date
-        daily_counts = self.df.groupby('date').size()
+        # Use a temporary Series to avoid modifying self.df
+        dates = self.df['timestamp'].dt.date
+        daily_counts = dates.value_counts().sort_index()
 
         # Standard interval counts for 30-min intervals
         expected_count = 48  # 24 hours * 2 intervals per hour
@@ -156,7 +159,7 @@ class MeterDataAggregator:
         for date, count in daily_counts.items():
             if count != expected_count:
                 # Convert first timestamp of this day to local time
-                first_ts = self.df[self.df['date'] == date]['timestamp'].iloc[0]
+                first_ts = self.df[dates == date]['timestamp'].iloc[0]
                 local_ts = convert_to_local_time(first_ts, self.state)
 
                 transitions.append({
@@ -166,9 +169,6 @@ class MeterDataAggregator:
                     'local_timezone': str(local_ts.tzinfo),
                     'transition_type': 'spring_forward' if count < expected_count else 'fall_back'
                 })
-
-        # Clean up temporary column
-        self.df = self.df.drop('date', axis=1)
 
         return transitions
 

@@ -16,19 +16,33 @@ class TimeRange:
         """
         Check if a time falls within this range.
 
-        Handles midnight wrap-around (e.g., 23:00-02:00).
+        Uses half-open interval semantics: [start, end) - includes start, excludes end.
+        For example, "16:00-20:00" matches 16:00:00 but NOT 20:00:00.
+
+        This means:
+        - 16:00:00 ✓ matches
+        - 19:59:59 ✓ matches
+        - 20:00:00 ✗ does NOT match (belongs to next period)
+
+        Handles midnight wrap-around (e.g., 23:00-02:00 covers 23:00-23:59 and 00:00-01:59).
 
         Args:
             check_time: Time to check
 
         Returns:
-            True if time is in range, False otherwise
+            True if time is in range [start, end), False otherwise
+
+        Note:
+            Define periods with no gaps to avoid unclassified intervals.
+            Example: Peak 07:00-17:00, Off-peak 17:00-07:00 (start of one = end of previous)
         """
         if self.start_time <= self.end_time:
             # Normal range within same day (e.g., 09:00-17:00)
+            # Includes start_time, excludes end_time
             return self.start_time <= check_time < self.end_time
         else:
             # Wraps around midnight (e.g., 23:00-02:00)
+            # Includes times >= start OR times < end
             return check_time >= self.start_time or check_time < self.end_time
 
     def __str__(self) -> str:
@@ -66,6 +80,137 @@ class PeriodDefinition:
             return False
 
         return any(time_range.contains(check_time) for time_range in ranges)
+
+
+def validate_no_overlaps(periods: List[PeriodDefinition]) -> List[str]:
+    """
+    Validate that time ranges don't overlap within the same day type.
+
+    Args:
+        periods: List of PeriodDefinition objects
+
+    Returns:
+        List of warning messages (empty if no overlaps)
+    """
+    warnings = []
+
+    for day_type in ['weekday', 'weekend', 'holiday']:
+        # Collect all ranges for this day type across all periods
+        ranges_by_period = []
+        for period in periods:
+            if day_type == 'weekday':
+                ranges = period.weekday_ranges
+            elif day_type == 'weekend':
+                ranges = period.weekend_ranges
+            else:
+                ranges = period.holiday_ranges
+
+            for time_range in ranges:
+                ranges_by_period.append((period.name, time_range))
+
+        # Check for overlaps
+        for i, (period1_name, range1) in enumerate(ranges_by_period):
+            for period2_name, range2 in ranges_by_period[i+1:]:
+                if _ranges_overlap(range1, range2):
+                    warnings.append(
+                        f"Overlap on {day_type}s: '{period1_name}' ({range1}) "
+                        f"overlaps with '{period2_name}' ({range2}). "
+                        f"First match wins - '{period1_name}' will be used."
+                    )
+
+    return warnings
+
+
+def _ranges_overlap(range1: TimeRange, range2: TimeRange) -> bool:
+    """
+    Check if two time ranges overlap.
+
+    Args:
+        range1: First TimeRange
+        range2: Second TimeRange
+
+    Returns:
+        True if ranges overlap, False otherwise
+    """
+    # Test if range1's start or end falls within range2, or vice versa
+    return (range1.contains(range2.start_time) or
+            range1.contains(range2.end_time) or
+            range2.contains(range1.start_time) or
+            range2.contains(range1.end_time))
+
+
+def validate_full_coverage(periods: List[PeriodDefinition]) -> List[str]:
+    """
+    Validate that time periods cover all 24 hours for each day type.
+
+    Checks every minute of the day to ensure at least one period covers it.
+
+    Args:
+        periods: List of PeriodDefinition objects
+
+    Returns:
+        List of warning messages for gaps (empty if full coverage)
+    """
+    from datetime import time, timedelta
+
+    warnings = []
+
+    for day_type in ['weekday', 'weekend', 'holiday']:
+        # Collect all ranges for this day type
+        all_ranges = []
+        for period in periods:
+            if day_type == 'weekday':
+                all_ranges.extend(period.weekday_ranges)
+            elif day_type == 'weekend':
+                all_ranges.extend(period.weekend_ranges)
+            else:
+                all_ranges.extend(period.holiday_ranges)
+
+        if not all_ranges:
+            warnings.append(f"No periods defined for {day_type}s - all intervals will be 'Unclassified'")
+            continue
+
+        # Check coverage by sampling every minute (1440 minutes in a day)
+        # This is thorough but fast enough for interactive use
+        uncovered_minutes = []
+        for minute in range(0, 24 * 60):
+            hours = minute // 60
+            mins = minute % 60
+            check_time = time(hours, mins)
+
+            # Check if any range covers this time
+            covered = any(r.contains(check_time) for r in all_ranges)
+            if not covered:
+                uncovered_minutes.append(check_time)
+
+        # Report gaps (group consecutive minutes into ranges)
+        if uncovered_minutes:
+            # Group into ranges
+            gaps = []
+            start = uncovered_minutes[0]
+            prev = uncovered_minutes[0]
+
+            for curr in uncovered_minutes[1:]:
+                # Check if consecutive (within 1 minute)
+                prev_total = prev.hour * 60 + prev.minute
+                curr_total = curr.hour * 60 + curr.minute
+                if curr_total - prev_total > 1:
+                    # Gap in uncovered minutes - close previous range
+                    gaps.append((start, prev))
+                    start = curr
+                prev = curr
+
+            # Close final range
+            gaps.append((start, prev))
+
+            # Format warning
+            gap_strs = [f"{s.strftime('%H:%M')}-{e.strftime('%H:%M')}" for s, e in gaps]
+            warnings.append(
+                f"Coverage gaps on {day_type}s: {', '.join(gap_strs)} are not covered by any period. "
+                f"These intervals will be classified as 'Unclassified'."
+            )
+
+    return warnings
 
 
 class TOUConfigurator:
@@ -278,5 +423,25 @@ class TOUConfigurator:
 
             if period.price_per_kwh is not None:
                 print(f"   Price: ${period.price_per_kwh:.4f}/kWh")
+
+        # Check for overlaps and warn user
+        overlap_warnings = validate_no_overlaps(self.periods)
+        if overlap_warnings:
+            print("\n" + "!" * 50)
+            print("⚠ OVERLAPPING TIME RANGES DETECTED")
+            print("!" * 50)
+            for warning in overlap_warnings:
+                print(f"  • {warning}")
+            print("\nNote: When times overlap, the first matching period is used.")
+
+        # Check for coverage gaps
+        coverage_warnings = validate_full_coverage(self.periods)
+        if coverage_warnings:
+            print("\n" + "!" * 50)
+            print("⚠ INCOMPLETE 24-HOUR COVERAGE")
+            print("!" * 50)
+            for warning in coverage_warnings:
+                print(f"  • {warning}")
+            print("\nRecommendation: Define periods to cover all 24 hours to avoid unclassified intervals.")
 
         print("\n" + "=" * 50)
