@@ -101,8 +101,8 @@ class GenericIntervalParser:
                     # Get reading value
                     value = row[reading_col]
 
-                    # Skip if value is null, empty, or zero
-                    if pd.isna(value) or value == '' or value == 0:
+                    # Skip if value is null or empty (but NOT zero - zero is valid consumption)
+                    if pd.isna(value) or value == '':
                         continue
 
                     try:
@@ -156,6 +156,16 @@ class GenericIntervalParser:
 
         # Sort by timestamp
         df = df.sort_values('timestamp').reset_index(drop=True)
+
+        # Check for duplicate timestamps (indicates data quality issue)
+        duplicates = df[df.duplicated(subset=['timestamp', 'nmi'], keep=False)]
+        if not duplicates.empty:
+            duplicate_count = len(duplicates)
+            unique_timestamps = duplicates['timestamp'].nunique()
+            warnings.warn(
+                f"Found {duplicate_count} duplicate intervals across {unique_timestamps} timestamps. "
+                f"This may indicate double-counted data or file corruption."
+            )
 
         return df
 

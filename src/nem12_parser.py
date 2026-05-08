@@ -137,31 +137,47 @@ class NEM12Parser:
         # Parse interval values (starting at field 2)
         # Number of values varies: typically 48 for 30-min intervals,
         # but can be 46 or 50 on DST transition days
+        #
+        # Strategy: Parse exactly expected_intervals OR until we hit 3+ consecutive
+        # non-numeric fields (which indicates we've reached metadata section)
         interval_values = []
         field_index = 2
+        consecutive_non_numeric = 0
 
-        while field_index < len(fields):
+        while field_index < len(fields) and consecutive_non_numeric < 3:
             value_str = fields[field_index].strip()
-
-            # Check if we've reached the quality method field
-            # Quality method is a single letter (A, E, F, S, etc.)
-            if len(value_str) == 1 and value_str.isalpha():
-                break
 
             # Try to parse as float
             try:
                 if value_str:
                     interval_values.append(float(value_str))
+                    consecutive_non_numeric = 0  # Reset counter on successful parse
                 else:
                     interval_values.append(None)
+                    consecutive_non_numeric = 0
             except ValueError:
-                # If can't parse as float, we've reached metadata fields
-                break
+                # Not a number - might be quality method or other metadata
+                consecutive_non_numeric += 1
+
+                # If we have expected number of intervals, stop here
+                if len(interval_values) >= expected_intervals - 5:  # Allow ±5 for DST
+                    break
+
+                # Otherwise, might be a coded value - keep trying
+                if consecutive_non_numeric >= 3:
+                    break
 
             field_index += 1
 
-        # Get quality method (should be at current field_index)
-        quality_method = fields[field_index] if field_index < len(fields) else 'A'
+        # Quality method should be at current position (after all interval values)
+        # Strip any whitespace and default to 'A' (Actual) if missing
+        quality_method = fields[field_index].strip() if field_index < len(fields) else 'A'
+
+        # Validate quality method is reasonable (single char, known code)
+        if quality_method and len(quality_method) > 2:
+            # Probably not a quality method, default to 'A'
+            warnings.warn(f"Unexpected quality method '{quality_method}' in record, defaulting to 'A'")
+            quality_method = 'A'
 
         # Remaining fields are optional metadata
         reason_code = None
@@ -238,6 +254,16 @@ class NEM12Parser:
 
         # Sort by timestamp
         df = df.sort_values('timestamp').reset_index(drop=True)
+
+        # Check for duplicate timestamps (indicates data quality issue)
+        duplicates = df[df.duplicated(subset=['timestamp', 'nmi'], keep=False)]
+        if not duplicates.empty:
+            duplicate_count = len(duplicates)
+            unique_timestamps = duplicates['timestamp'].nunique()
+            warnings.warn(
+                f"Found {duplicate_count} duplicate intervals across {unique_timestamps} timestamps. "
+                f"This may indicate double-counted data or file corruption."
+            )
 
         return df
 
